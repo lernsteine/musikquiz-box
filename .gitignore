@@ -1,0 +1,11 @@
+# Persoenliche Einstellungen und Zugangsdaten bleiben auf der Box
+box/*.json
+box/*.neu
+box/*.wav
+box/kontakt.txt
+box/aufnahmen/
+*.pdf
+# Eigene Musik gehoert nie ins Repository
+musik/*
+!musik/LIESMICH.txt
+__pycache__/

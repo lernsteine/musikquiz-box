@@ -1,0 +1,128 @@
+#!/usr/bin/python3 -I
+# Musikquiz-Box - WLAN einrichten. Laeuft als root, liest einen Auftrag (JSON) von der Eingabe
+import json
+import re
+import subprocess
+import sys
+import time
+
+
+def nmcli(*werte, zeit=60):
+    try:
+        lauf = subprocess.run(["/usr/bin/nmcli", *werte], capture_output=True, text=True, timeout=zeit)
+        return lauf.returncode, lauf.stdout, lauf.stderr
+    except subprocess.TimeoutExpired:
+        return 1, "", "timeout"
+
+
+def tabelle(*werte):
+    # nmcli -t trennt mit : und schuetzt echte Doppelpunkte mit \
+    return [teile(zeile) for zeile in nmcli("-t", *werte)[1].splitlines()]
+
+
+def teile(zeile):
+    felder, feld, i = [], "", 0
+    while i < len(zeile):
+        if zeile[i] == "\\" and i + 1 < len(zeile):
+            feld += zeile[i + 1]
+            i += 1
+        elif zeile[i] == ":":
+            felder.append(feld)
+            feld = ""
+        else:
+            feld += zeile[i]
+        i += 1
+    return felder + [feld]
+
+
+def aktives():
+    # (Kennung der Verbindung, Geraet) des laufenden WLANs
+    for uuid, art, geraet in tabelle("-f", "UUID,TYPE,DEVICE", "connection", "show", "--active"):
+        if art == "802-11-wireless":
+            return uuid, geraet
+    return None, None
+
+
+def name_von(uuid):
+    zeilen = nmcli("-g", "802-11-wireless.ssid", "connection", "show", uuid)[1].splitlines()
+    return teile(zeilen[0])[0] if zeilen and zeilen[0] else ""
+
+
+def stand():
+    uuid, geraet = aktives()
+    if not uuid:
+        return {"ok": True, "ssid": "", "adresse": ""}
+    adresse = nmcli("-g", "IP4.ADDRESS", "device", "show", geraet)[1].split("/")[0].strip()
+    return {"ok": True, "ssid": name_von(uuid), "adresse": adresse}
+
+
+def liste():
+    if not any(zeile[1:2] == ["wifi"] for zeile in tabelle("-f", "DEVICE,TYPE", "device")):
+        return {"ok": False, "netze": [], "grund": "Der WLAN-Stick wird nicht erkannt. Bitte ausschalten und den Stick neu einstecken."}
+    if nmcli("-g", "WIFI", "radio")[1].strip() == "disabled":
+        nmcli("radio", "wifi", "on")
+        time.sleep(4)
+    netze = {}
+    for neu_suchen in ("yes", "auto", "yes"):       # der Stick braucht manchmal mehrere Anlaeufe
+        for ssid, staerke, schutz in tabelle("-f", "SSID,SIGNAL,SECURITY", "device", "wifi", "list", "--rescan", neu_suchen):
+            if ssid and "802.1X" not in schutz:
+                if ssid not in netze or int(staerke) > netze[ssid]["staerke"]:
+                    netze[ssid] = {"ssid": ssid, "staerke": int(staerke), "offen": schutz in ("", "--")}
+        if netze:
+            break
+        time.sleep(4)
+    return {"ok": True, "netze": sorted(netze.values(), key=lambda n: -n["staerke"])}
+
+
+def verbinde(ssid, passwort, versteckt):
+    if not isinstance(ssid, str) or not 0 < len(ssid.encode()) <= 32 or ssid.startswith("-"):
+        return {"ok": False, "grund": "Der Name des WLANs ist ungültig."}
+    if passwort and not 8 <= len(passwort) <= 64:
+        return {"ok": False, "grund": "Das Passwort muss 8 bis 63 Zeichen haben."}
+    gefunden = liste()
+    if not gefunden["ok"]:
+        return {"ok": False, "grund": gefunden["grund"]}
+    if gefunden["netze"] and not versteckt and ssid not in [n["ssid"] for n in gefunden["netze"]]:
+        time.sleep(3)               # manche Netze fehlen beim ersten Suchen
+        if ssid not in [n["ssid"] for n in liste()["netze"]]:
+            return {"ok": False, "grund": "Dieses WLAN ist nicht zu finden. Der kleine WLAN-Stick kennt nur 2,4 GHz, kein 5 GHz."}
+    vorher, _ = aktives()
+    neu = "alpha-%d" % time.time()
+    befehl = ["-w", "45", "device", "wifi", "connect", ssid, "name", neu]
+    if passwort:
+        befehl += ["password", passwort]
+    if versteckt:
+        befehl += ["hidden", "yes"]
+    code, _, meldung = nmcli(*befehl, zeit=70)
+    if code == 0:
+        nmcli("connection", "modify", neu, "connection.autoconnect", "yes", "connection.autoconnect-priority", "10")
+        # Aeltere eigene Eintraege fuer dasselbe Netz aufraeumen
+        for name, art in tabelle("-f", "NAME,TYPE", "connection", "show"):
+            if art == "802-11-wireless" and re.fullmatch(r"alpha-\d+", name) and name != neu and name_von(name) == ssid:
+                nmcli("connection", "delete", name)
+        return stand()
+    nmcli("connection", "delete", neu)
+    if vorher:
+        nmcli("-w", "40", "connection", "up", vorher)   # altes WLAN zurueckholen
+    falsch = re.search(r"secrets|password|property is invalid|802-11-wireless-security", meldung, re.I)
+    grund = "Das Passwort stimmt wahrscheinlich nicht." if falsch else "Die Box bekam keine Verbindung."
+    if vorher and aktives()[0] == vorher:
+        grund += " Das bisherige WLAN ist wieder aktiv."
+    return {"ok": False, "grund": grund}
+
+
+def main():
+    auftrag = json.load(sys.stdin)
+    if auftrag["art"] == "stand":
+        antwort = stand()
+    elif auftrag["art"] == "liste":
+        antwort = liste()
+    elif auftrag["art"] == "verbinde":
+        antwort = verbinde(auftrag["ssid"], auftrag.get("passwort", ""), bool(auftrag.get("versteckt")))
+    else:
+        antwort = {"ok": False, "grund": "Unbekannter Auftrag"}
+    print(json.dumps(antwort))
+
+
+if __name__ == "__main__":
+    main()

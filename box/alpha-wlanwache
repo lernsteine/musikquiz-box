@@ -1,0 +1,68 @@
+#!/bin/bash
+# Musikquiz-Box - bemerkt WLAN-Ausfaelle, schreibt sie auf und verbindet neu (laeuft als root)
+LOG="${ALPHA_LOG:-/var/log/alpha-wlan.log}"
+SYS="${ALPHA_SYS:-/sys}"
+TAKT="${ALPHA_TAKT:-20}"
+
+schreibe() {
+  echo "$(date '+%d.%m. %H:%M:%S') $*" >> "$LOG"
+  tail -n 300 "$LOG" > "$LOG.neu" && cat "$LOG.neu" > "$LOG" && rm -f "$LOG.neu"
+}
+
+wlan_geraet() {
+  for d in "$SYS"/class/net/*; do
+    [ -e "$d/wireless" ] || [ -e "$d/phy80211" ] || continue
+    basename "$d"; return
+  done
+}
+
+merke_stick() {  # USB-Pfad merken, solange der Stick da ist
+  local g; g=$(wlan_geraet)
+  [ -n "$g" ] && STICK=$(dirname "$(readlink -f "$SYS/class/net/$g/device")")
+}
+
+verbunden() {
+  local g tor
+  g=$(wlan_geraet); [ -n "$g" ] || return 1
+  tor=$(ip route show default dev "$g" | awk '{print $3; exit}'); [ -n "$tor" ] || return 1
+  ping -c 2 -W 3 -q -I "$g" "$tor" >/dev/null 2>&1 && return 0
+  # Mancher Router beantwortet kein ping, dann zaehlt der direkte Kontakt
+  ip neigh show "$tor" dev "$g" | grep -qE 'REACHABLE|DELAY'
+}
+
+bericht() {
+  schreibe "  Strom: $(vcgencmd get_throttled 2>/dev/null) | Stick: $(wlan_geraet || true) | $(nmcli -t -f DEVICE,TYPE,STATE,REASON device 2>/dev/null | grep ':wifi:' | head -1)"
+  journalctl -k --since "-4min" --no-pager -o cat 2>/dev/null |
+    grep -iE 'wlan|rtl|8192|8188|usb .*(disconnect|reset|error|new)|voltage' | tail -8 |
+    while IFS= read -r zeile; do schreibe "  Kern: $zeile"; done
+}
+
+STICK=""
+FEHLT=0
+WAR_DA=0
+schreibe "Wache gestartet"
+while true; do
+  if verbunden; then
+    [ "$FEHLT" -ge 3 ] && schreibe "Wieder verbunden nach $((FEHLT * TAKT)) s"
+    [ "$WAR_DA" = 0 ] && schreibe "Verbunden, $(vcgencmd get_throttled 2>/dev/null)"
+    FEHLT=0; WAR_DA=1
+    merke_stick
+  elif [ -n "$(find /dev/shm/alpha-wlan-modus -mmin -3 2>/dev/null)" ]; then
+    FEHLT=0           # am Display wird gerade ein WLAN eingerichtet
+  else
+    FEHLT=$((FEHLT + 1))
+    merke_stick
+    case "$FEHLT" in
+      3)  schreibe "AUSFALL: keine Verbindung zum Router"; bericht
+          schreibe "Versuch 1: WLAN aus und wieder ein"
+          nmcli radio wifi off; sleep 3; nmcli radio wifi on ;;
+      9|30|90)
+          schreibe "Versuch 2: Stick neu starten (${STICK:-Stick nie gesehen})"; bericht
+          if [ -n "$STICK" ] && [ -e "$STICK/authorized" ]; then
+            echo 0 > "$STICK/authorized"; sleep 3; echo 1 > "$STICK/authorized"
+          fi ;;
+      270) FEHLT=89 ;;  # danach alle 60 Minuten
+    esac
+  fi
+  sleep "$TAKT"
+done

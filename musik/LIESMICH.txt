@@ -1,0 +1,2 @@
+Hier kommt die eigene Musik hinein (MP3, M4A, OGG, FLAC, WAV), gern in Unterordnern.
+Danach: python3 karten/karten_drucken.py
